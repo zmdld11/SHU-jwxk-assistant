@@ -3,7 +3,13 @@
 """
 import json
 import logging
+import os
 import re
+import socket
+import sys
+import threading
+import time
+import webbrowser
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -15,7 +21,10 @@ from grabber import CourseGrabber
 
 # 配置日志（控制台 + 文件，每次启动清空旧日志）
 LOG_FILE = Path(__file__).parent / 'app.log'
-LOG_FILE.write_text('', encoding='utf-8')
+try:
+    LOG_FILE.write_text('', encoding='utf-8')
+except OSError as e:
+    print(f'[warn] 无法清空日志文件 {LOG_FILE}: {e}（可能已有实例在运行）')
 
 logging.basicConfig(
     level=logging.INFO,
@@ -26,6 +35,16 @@ fh = logging.FileHandler(LOG_FILE, encoding='utf-8')
 fh.setLevel(logging.INFO)
 fh.setFormatter(logging.Formatter('%(asctime)s [%(name)s] %(levelname)s: %(message)s'))
 logging.getLogger().addHandler(fh)
+
+
+class _DropDevServerWarning(logging.Filter):
+    """屏蔽 werkzeug 每次启动都会打印的 development server 警告（不是错误）"""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return 'development server' not in record.getMessage()
+
+
+logging.getLogger('werkzeug').addFilter(_DropDevServerWarning())
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +72,80 @@ _schedule_cache: list[dict] = []  # [{day, start, end, weeks, name, kch_id, jxb_
 WATCHLIST_FILE = Path(__file__).parent / 'watchlist.json'
 env_path = Path(__file__).parent / '.env'
 
+# .env 键 -> Config 属性（自动检测后写回 .env 的字段）
+ENV_BACKED_FIELDS = {
+    'XKXNM': 'xkxnm',
+    'XKXQM': 'xkxqm',
+    'XH_ID': 'xh_id',
+    'XQH_ID': 'xqh_id',
+    'JG_ID': 'jg_id',
+    'ZYH_ID': 'zyh_id',
+    'ZYFX_ID': 'zyfx_id',
+    'NJDM_ID': 'njdm_id',
+    'BH_ID': 'bh_id',
+    'XBM': 'xbm',
+    'XSLBDM': 'xslbdm',
+    'MZM': 'mzm',
+    'XZ': 'xz',
+    'CCDM': 'ccdm',
+    'XSBJ': 'xsbj',
+    'XKKZ_ID': 'xkkz_id',
+}
+
+
+def selection_index_url() -> str:
+    return f'{config.base_url}/xsxk/zzxkyzb_cxZzxkYzbIndex.html?gnmkdm=N253512&layout=default'
+
+
+def parse_page_params(html: str) -> dict:
+    """提取页面中所有 name/value 字段（先出现的优先）"""
+    params: dict[str, str] = {}
+    for m in re.finditer(r'name="([^"]+)"[^>]*value="([^"]*)"', html or ''):
+        params.setdefault(m.group(1), m.group(2))
+    return params
+
+
+def is_login_page(resp) -> bool:
+    """判断响应是不是登录页。
+
+    注意：不能用 "登录" 二字判断——正常的选课页内联 JS 里就有
+    "会话过期返回登录页"、"请重新登录后再下载" 等文字，会把有效会话误判成过期。
+    """
+    url = (getattr(resp, 'url', '') or '').lower()
+    if 'login_slogin' in url or 'dl_loginforward' in url:
+        return True
+    text = getattr(resp, 'text', '') or ''
+    # 登录页有用户名输入框；选课页有 firstXkkzId
+    if 'name="yhm"' in text and 'firstXkkzId' not in text:
+        return True
+    return False
+
+
+def update_env_file(values: dict) -> None:
+    """把 {ENV_KEY: value} 写回 .env，保留其它行和注释"""
+    if not env_path.exists():
+        logger.warning('.env 不存在，跳过写回')
+        return
+    content = env_path.read_text('utf-8')
+    original = content
+    for key, val in values.items():
+        if val is None or str(val) == '':
+            continue
+        val = str(val)
+        pattern = rf'^{re.escape(key)}=.*$'
+        repl = f'{key}={val}'
+        if re.search(pattern, content, re.MULTILINE):
+            content = re.sub(pattern, lambda _m: repl, content, count=1, flags=re.MULTILINE)
+        else:
+            content = content.rstrip('\n') + f'\n{key}={val}\n'
+    if content != original:
+        env_path.write_text(content, 'utf-8')
+
+
+def persist_detected_params() -> None:
+    """把当前生效的参数写回 .env，重启后仍然可用"""
+    update_env_file({key: getattr(config, attr, '') for key, attr in ENV_BACKED_FIELDS.items()})
+
 
 def load_schedule_cache() -> bool:
     """加载课表到缓存（app启动时 + 手动刷新）"""
@@ -63,6 +156,10 @@ def load_schedule_cache() -> bool:
                    'xsdm': '', 'kclbdm': '', 'kclxdm': ''}
         resp = monitor.session.post(url, data=payload, timeout=10)
         if resp.status_code == 200:
+            if 'text/html' in resp.headers.get('Content-Type', ''):
+                logger.warning('课表预加载失败: 会话已过期（返回登录页）')
+                monitor.mark_cookies_invalid()
+                return False
             data = resp.json()
             _schedule_cache = []
             for item in data.get('kbList', []):
@@ -86,74 +183,76 @@ def load_schedule_cache() -> bool:
         return False
 
 
-def auto_detect_params():
-    """从教务系统页面自动提取所有参数（包括学期、用户上下文、选课控制ID等）"""
+def auto_detect_params() -> tuple[list[str], str]:
+    """从教务系统页面自动提取所有参数（学期、用户上下文、选课轮次等）
+
+    返回 (变更列表, 错误信息)；错误信息为空表示检测流程正常执行。
+    """
     global config, monitor
-    updated = []
+    updated: list[str] = []
     try:
-        url = f'{config.base_url}/xsxk/zzxkyzb_cxZzxkYzbIndex.html?gnmkdm=N253512&layout=default'
-        resp = monitor.session.get(url, timeout=10)
+        resp = monitor.session.get(selection_index_url(), timeout=10)
+        if resp.status_code == 901 or is_login_page(resp):
+            msg = '会话已过期，页面跳转到登录页'
+            logger.warning(f'自动检测参数: {msg}')
+            monitor.mark_cookies_invalid()
+            return updated, msg
         if resp.status_code != 200:
-            logger.warning(f'自动检测参数: 页面获取失败 HTTP {resp.status_code}')
-            return updated
-        html = resp.text
+            msg = f'页面获取失败 HTTP {resp.status_code}'
+            logger.warning(f'自动检测参数: {msg}')
+            return updated, msg
 
-        # 提取所有隐藏字段参数
-        page_params = {}
-        for m in re.finditer(r'name=\"([^\"]+)\"[^>]*value=\"([^\"]*)\"', html):
-            key, val = m.group(1), m.group(2)
-            if key not in page_params:
-                page_params[key] = val
-
+        page_params = parse_page_params(resp.text)
         if not page_params:
-            logger.warning('自动检测参数: 未从页面提取到任何参数')
-            return updated
+            msg = '未从页面提取到任何参数'
+            logger.warning(f'自动检测参数: {msg}')
+            return updated, msg
 
-        # 使用 Config 的 update_from_page 方法更新
-        config_updates = config.update_from_page(page_params)
-        if config_updates:
-            for msg in config_updates:
-                logger.info(f'参数更新: {msg}')
-            updated.extend(config_updates)
+        # 页面上 xkkz_id 输入框是空的，当前轮次 ID 实际在 firstXkkzId 里
+        if not page_params.get('xkkz_id') and page_params.get('firstXkkzId'):
+            page_params['xkkz_id'] = page_params['firstXkkzId']
 
-        # 同时将关键参数持久化到 .env
-        env_keys = {
-            'XKXNM': config.xkxnm,
-            'XKXQM': config.xkxqm,
-            'XH_ID': config.xh_id,
-            'XQH_ID': config.xqh_id,
-            'JG_ID': config.jg_id,
-            'ZYH_ID': config.zyh_id,
-            'ZYFX_ID': config.zyfx_id,
-            'NJDM_ID': config.njdm_id,
-            'BH_ID': config.bh_id,
-            'XBM': config.xbm,
-            'XSLBDM': config.xslbdm,
-            'MZM': config.mzm,
-            'XZ': config.xz,
-            'CCDM': config.ccdm,
-            'XSBJ': config.xsbj,
-            'XKKZ_ID': config.xkkz_id,
-        }
+        updated += config.update_from_page(page_params)
 
-        if env_path.exists():
-            content = env_path.read_text('utf-8')
-            for key, val in env_keys.items():
-                if val:
-                    pattern = rf'^{key}=.*$'
-                    replacement = f'{key}={val}'
-                    if re.search(pattern, content, re.MULTILINE):
-                        content = re.sub(pattern, replacement, content, flags=re.MULTILINE)
-                    else:
-                        content += f'\n{key}={val}'
-            env_path.write_text(content, 'utf-8')
+        # 第二跳：选课展示页里才有当前轮次 xklc / xklcmc（例如“第2轮”）
+        if config.xkkz_id:
+            try:
+                display_resp = monitor.session.post(
+                    f'{config.base_url}/xsxk/zzxkyzb_cxZzxkYzbDisplay.html?gnmkdm=N253512',
+                    data={
+                        'xkkz_id': config.xkkz_id,
+                        'kklxdm': config.kklxdm or page_params.get('firstKklxdm', '01'),
+                        'xszxzt': page_params.get('xszxzt', '1'),
+                        'njdm_id': config.njdm_id,
+                        'zyh_id': config.zyh_id,
+                        'kspage': 0,
+                        'jspage': 0,
+                    },
+                    timeout=10,
+                )
+                if display_resp.status_code == 200 and not is_login_page(display_resp):
+                    updated += config.update_from_page(parse_page_params(display_resp.text))
+            except Exception as e:
+                logger.warning(f'自动检测参数: 获取选课轮次失败 {e}')
 
+        for msg in updated:
+            logger.info(f'参数更新: {msg}')
+
+        persist_detected_params()
+
+        if updated:
+            monitor.config = config
+            monitor._session = None
+
+        logger.info(
+            '参数检测完成: 学年=%s 学期=%s 轮次=%s(%s) xkkz_id=%s',
+            config.xkxnm, config.xkxqm, config.xklcmc or '?', config.xklc,
+            (config.xkkz_id[:8] + '...') if config.xkkz_id else '(空)',
+        )
+        return updated, ''
     except Exception as e:
         logger.warning(f'自动检测参数异常: {e}')
-    if updated:
-        monitor.config = config
-        monitor._session = None
-    return updated
+        return updated, f'自动检测异常: {e}'
 
 
 def load_watchlist():
@@ -602,7 +701,7 @@ def api_grab_add():
     pre_payload = {
         'jxb_ids': jxb_ids, 'xkxnm': config.xkxnm, 'xkxqm': config.xkxqm,
         'bj': '7', 'kch_id': kch_id,
-        'njdm_id': config.njdm_id, 'zyh_id': config.zyh_id, 'kklxdm': '01',
+        'njdm_id': config.njdm_id, 'zyh_id': config.zyh_id, 'kklxdm': config.kklxdm or '01',
     }
     try:
         pre_resp = monitor.session.post(pre_url, data=pre_payload, timeout=10)
@@ -624,7 +723,7 @@ def api_grab_add():
         'rwlx': '1', 'rlkz': '0', 'cdrlkz': '0', 'rlzlkz': '1',
         'sxbj': '1', 'xxkbj': '0', 'qz': '0', 'cxbj': '0',
         'xkkz_id': xkkz_id, 'njdm_id': config.njdm_id, 'zyh_id': config.zyh_id,
-        'kklxdm': '01', 'xklc': '2',
+        'kklxdm': config.kklxdm or '01', 'xklc': config.xklc or '2',
         'xkxnm': config.xkxnm, 'xkxqm': config.xkxqm, 'jcxx_id': '',
     }
     try:
@@ -688,20 +787,29 @@ def api_grab_auto_list():
 
 
 def verify_cookies() -> tuple[bool, str]:
-    """实际验证 Cookie 是否有效（访问选课页面测试）"""
+    """实际验证 Cookie 是否有效（加载选课页，检查会话标记而不是“登录”二字）"""
     try:
-        url = f'{config.base_url}/xsxk/zzxkyzb_cxZzxkYzbIndex.html?gnmkdm=N253512&layout=default'
-        resp = monitor.session.get(url, timeout=10)
-        if resp.status_code == 901:
-            return False, '会话已过期 (HTTP 901)'
-        if resp.status_code == 200:
-            # 检查页面内容是否包含登录页特征
-            if '登录' in resp.text or 'login' in resp.text.lower():
-                return False, '页面跳转到了登录页'
-            return True, '正常'
-        return False, f'HTTP {resp.status_code}'
+        resp = monitor.session.get(selection_index_url(), timeout=10)
     except Exception as e:
         return False, f'网络错误: {str(e)}'
+
+    if resp.status_code == 901:
+        monitor.mark_cookies_invalid()
+        return False, '会话已过期 (HTTP 901)'
+    if resp.status_code != 200:
+        return False, f'HTTP {resp.status_code}'
+
+    text = resp.text or ''
+    if is_login_page(resp):
+        monitor.mark_cookies_invalid()
+        return False, '会话已过期，教务系统跳转到了登录页'
+
+    # 有效选课页会带有学生上下文/轮次字段
+    if 'name="xh_id"' in text or 'firstXkkzId' in text or 'id="iskxk"' in text:
+        monitor.mark_cookies_valid()
+        return True, '正常'
+
+    return False, '未获取到选课页面（会话可能已过期）'
 
 
 # ==================== 配置 API ====================
@@ -737,15 +845,16 @@ def api_refresh():
             return jsonify({'success': False, 'message': f'Cookie 无效: {cookie_msg}'})
 
         # 2. 重新检测参数
-        updated = auto_detect_params()
+        updated, detect_err = auto_detect_params()
+        if detect_err:
+            return jsonify({'success': False, 'message': f'参数检测失败: {detect_err}'})
 
         # 3. 刷新课表
         schedule_ok = load_schedule_cache()
 
         # 4. 获取选课时间（如果页面有）
         try:
-            url = f'{config.base_url}/xsxk/zzxkyzb_cxZzxkYzbIndex.html?gnmkdm=N253512&layout=default'
-            resp = monitor.session.get(url, timeout=10)
+            resp = monitor.session.get(selection_index_url(), timeout=10)
             if resp.status_code == 200:
                 html = resp.text
                 # 提取选课时间
@@ -764,6 +873,13 @@ def api_refresh():
             'updated': updated,
             'schedule_loaded': schedule_ok,
             'semester': f'{config.xkxnmc or config.xkxnm} {config.xkxqmc or config.xkxqm}',
+            'params': {
+                'xkxnm': config.xkxnm,
+                'xkxqm': config.xkxqm,
+                'xkkz_id': config.xkkz_id,
+                'xklc': config.xklc,
+                'xklcmc': config.xklcmc,
+            },
         })
     except Exception as e:
         logger.error(f'刷新参数异常: {e}')
@@ -814,25 +930,17 @@ def api_update_cookies():
         return jsonify({'success': False, 'message': '未找到 JSESSIONID 或 route'})
 
     # 更新 .env
-    env_path = Path(__file__).parent / '.env'
     if not env_path.exists():
         return jsonify({'success': False, 'message': '.env 文件不存在'})
 
-    content = env_path.read_text('utf-8')
-    for key, value in updated.items():
-        k = f'COOKIE_{key.upper()}'
-        if re.search(rf'^{k}=', content, re.MULTILINE):
-            content = re.sub(rf'^{k}=.*', f'{k}={value}', content, flags=re.MULTILINE)
-        else:
-            content += f'{k}={value}\n'
-
-    env_path.write_text(content, 'utf-8')
+    update_env_file({f'COOKIE_{key.upper()}': value for key, value in updated.items()})
 
     # 重新加载
     global config, monitor
     config = Config()
     monitor.config = config
     monitor._session = None
+    monitor.mark_cookies_valid()
 
     logger.info(f'Cookies 已更新: {", ".join(updated.keys())}')
 
@@ -845,7 +953,7 @@ def api_update_cookies():
 
 @app.route('/api/config/update', methods=['POST'])
 def api_config_update():
-    """更新 .env 中的配置项"""
+    """更新 .env 中的配置项（设置页手动修改学期/轮次等参数）"""
     data = request.get_json()
     if not data:
         return jsonify({'success': False, 'message': '请提供配置项'})
@@ -854,49 +962,49 @@ def api_config_update():
     field_map = {
         'xkxnm': 'XKXNM',
         'xkxqm': 'XKXQM',
+        'xkkz_id': 'XKKZ_ID',
         'check_interval': 'CHECK_INTERVAL',
         'class_capacity': 'CLASS_CAPACITY',
-        'xkkz_id': 'XKKZ_ID',
+        'xh_id': 'XH_ID',
+        'xqh_id': 'XQH_ID',
         'jg_id': 'JG_ID',
         'zyh_id': 'ZYH_ID',
+        'zyfx_id': 'ZYFX_ID',
         'bh_id': 'BH_ID',
         'njdm_id': 'NJDM_ID',
+        'xbm': 'XBM',
+        'xslbdm': 'XSLBDM',
+        'mzm': 'MZM',
+        'xz': 'XZ',
+        'ccdm': 'CCDM',
+        'xsbj': 'XSBJ',
     }
 
-    env_path = Path(__file__).parent / '.env'
     if not env_path.exists():
         return jsonify({'success': False, 'message': '.env 文件不存在'})
 
-    lines = env_path.read_text('utf-8').splitlines()
-    updated_keys = []
-
+    updates = {}
     for field, env_key in field_map.items():
         if field in data and data[field] is not None:
-            new_value = str(data[field]).strip()
-            found = False
-            new_lines = []
-            for line in lines:
-                if line.strip().startswith(f'{env_key}='):
-                    if not found:
-                        new_lines.append(f'{env_key}={new_value}')
-                        found = True
-                else:
-                    new_lines.append(line)
-            if not found:
-                new_lines.append(f'{env_key}={new_value}')
-            lines = new_lines
-            updated_keys.append(env_key)
+            updates[env_key] = str(data[field]).strip()
 
-    env_path.write_text('\n'.join(lines) + '\n', 'utf-8')
+    if not updates:
+        return jsonify({'success': False, 'message': '没有可更新的配置项'})
 
-    # 重新加载配置
-    global config
+    update_env_file(updates)
+
+    # 重新加载配置，并同步给监控服务（否则改了参数也要重启才生效）
+    global config, monitor
     config = Config()
+    monitor.config = config
+    monitor._session = None
+
+    logger.info(f'配置已更新: {", ".join(updates.keys())}')
 
     return jsonify({
         'success': True,
-        'message': f'已更新: {", ".join(updated_keys)}',
-        'updated': updated_keys,
+        'message': f'已更新: {", ".join(updates.keys())}',
+        'updated': list(updates.keys()),
     })
 
 
@@ -952,7 +1060,33 @@ def api_schedule():
 
 # ==================== 启动 ====================
 
+def _port_in_use(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(0.5)
+        return s.connect_ex(('127.0.0.1', port)) == 0
+
+
+def _open_browser_when_ready(port: int, timeout: float = 30.0) -> None:
+    """等端口真正开始监听后再打开浏览器，避免启动竞态报“无法访问此网站”"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            with socket.create_connection(('127.0.0.1', port), timeout=0.3):
+                webbrowser.open(f'http://127.0.0.1:{port}')
+                return
+        except OSError:
+            time.sleep(0.2)
+    logger.warning('等待 Web 服务超时，请手动打开 http://127.0.0.1:%s', port)
+
+
 def main():
+    port = int(os.getenv('PORT', '5000'))
+
+    if _port_in_use(port):
+        logger.error(f'端口 {port} 已被占用：可能已有一个助手实例在运行，请先关闭它再启动')
+        print(f'[错误] 端口 {port} 已被占用，请先关闭已在运行的助手实例。')
+        sys.exit(1)
+
     # 检查配置
     missing = config.validate()
     if missing:
@@ -961,9 +1095,11 @@ def main():
     else:
         logger.info('配置验证通过')
         # 自动检测参数更新
-        updated = auto_detect_params()
+        updated, detect_err = auto_detect_params()
         if updated:
             logger.info(f'自动更新参数: {updated}')
+        if detect_err:
+            logger.warning(f'参数自动检测未完成: {detect_err}')
         # 预加载课表和监控列表（仅配置完整时）
         load_schedule_cache()
         load_watchlist()
@@ -980,7 +1116,7 @@ def main():
                 f'{config.base_url}/xsxk/zzxkyzb_cxXkTitleMsg.html?gnmkdm=N253512',
                 data={'jxb_ids': info['jxb_id'], 'xkxnm': config.xkxnm,
                       'xkxqm': config.xkxqm, 'bj': '7', 'kch_id': info['kch_id'],
-                      'njdm_id': config.njdm_id, 'zyh_id': config.zyh_id, 'kklxdm': '01'},
+                      'njdm_id': config.njdm_id, 'zyh_id': config.zyh_id, 'kklxdm': config.kklxdm or '01'},
                 timeout=10)
             if resp.status_code == 200:
                 try:
@@ -996,7 +1132,7 @@ def main():
                       'sxbj': '1', 'xxkbj': '0', 'qz': '0', 'cxbj': '0',
                       'xkkz_id': info.get('xkkz_id', config.xkkz_id),
                       'njdm_id': config.njdm_id, 'zyh_id': config.zyh_id,
-                      'kklxdm': '01', 'xklc': '2',
+                      'kklxdm': config.kklxdm or '01', 'xklc': config.xklc or '2',
                       'xkxnm': config.xkxnm, 'xkxqm': config.xkxqm, 'jcxx_id': ''},
                 timeout=15)
             logger.info(f'自动抢课结果: HTTP {resp2.status_code}')
@@ -1016,10 +1152,15 @@ def main():
 
     logger.info('=' * 40)
     logger.info('选课监控系统 Web 界面启动')
-    logger.info(f'访问地址: http://127.0.0.1:5000')
+    logger.info(f'访问地址: http://127.0.0.1:{port}')
     logger.info('=' * 40)
 
-    app.run(debug=True, host='127.0.0.1', port=5000, use_reloader=False)
+    # 由程序在服务就绪后打开浏览器（启动脚本里不要再提前 start 浏览器）
+    if os.getenv('AUTO_OPEN_BROWSER', '1').lower() not in ('0', 'false', 'no'):
+        threading.Thread(target=_open_browser_when_ready, args=(port,), daemon=True).start()
+
+    # debug 必须关闭：开着会触发重载与额外调试行为，也更容易打印“development server”警告
+    app.run(debug=False, host='127.0.0.1', port=port, use_reloader=False, threaded=True)
 
 
 if __name__ == '__main__':

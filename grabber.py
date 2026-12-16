@@ -84,7 +84,7 @@ class CourseGrabber:
             'xkkz_id': task.payload.get('xkkz_id', self.config.xkkz_id),
             'njdm_id': self.config.njdm_id,
             'zyh_id': self.config.zyh_id,
-            'kklxdm': '01', 'xklc': '2',
+            'kklxdm': self.config.kklxdm or '01', 'xklc': self.config.xklc or '2',
             'xkxnm': self.config.xkxnm,
             'xkxqm': self.config.xkxqm,
             'jcxx_id': '',
