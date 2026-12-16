@@ -171,6 +171,12 @@ class MonitorService:
         try:
             resp = self.session.post(url, data=payload, timeout=10)
             if resp.status_code == 200:
+                # 会话过期时教务系统会返回登录页 HTML，而不是 JSON
+                ctype = resp.headers.get('Content-Type', '')
+                if 'text/html' in ctype or resp.text.lstrip().startswith('<'):
+                    logger.warning('查询返回登录页 HTML，会话已过期')
+                    self.mark_cookies_invalid()
+                    return [], '会话已过期（返回登录页），请更新 Cookies'
                 data = resp.json()
                 self._normalize_items(data, kch_id or keyword)
                 logger.info(f'搜索成功: 学年={xnm}, 学期={xqm}, 返回 {len(data)} 条')
@@ -418,6 +424,10 @@ class MonitorService:
             for gid in self._grab_list:
                 if self._grab_list[gid]['status'] not in ('成功', '已取消'):
                     self._grab_list[gid]['status'] = 'Cookies已过期'
+
+    def mark_cookies_valid(self):
+        """更新 Cookie 后清除过期标记，允许重新启动监控/抢课"""
+        self._cookies_invalid = False
 
     def _run_loop(self):
         while self._running:

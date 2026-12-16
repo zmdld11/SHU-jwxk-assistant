@@ -18,20 +18,47 @@
 
             <!-- Quick Config -->
             <div class="section-card">
-                <h5><i class="fas fa-sliders-h me-2 text-primary"></i>监控设置</h5>
-                <p class="text-muted-small">xkxnm/xkxqm/xkkz_id 启动时自动从教务系统获取，无需手动填写</p>
-                <div class="mb-3">
-                    <label class="form-label">检查间隔 (秒)</label>
-                    <input type="number" class="form-control" id="cfg_interval" placeholder="30">
+                <h5><i class="fas fa-sliders-h me-2 text-primary"></i>学期与选课参数</h5>
+                <p class="text-muted-small">参数会优先从教务系统自动获取；获取不到时可在下方手动填写并保存（保存后立即生效，无需重启）。</p>
+                <div class="row g-2">
+                    <div class="col-6">
+                        <label class="form-label">学年码 <code>xkxnm</code></label>
+                        <input type="text" class="form-control" id="cfg_xkxnm" placeholder="如 2026">
+                    </div>
+                    <div class="col-6">
+                        <label class="form-label">学期码 <code>xkxqm</code></label>
+                        <input type="text" class="form-control" id="cfg_xkxqm" placeholder="如 16">
+                    </div>
+                    <div class="col-12">
+                        <label class="form-label">选课轮次控制 ID <code>xkkz_id</code></label>
+                        <input type="text" class="form-control font-monospace" id="cfg_xkkz_id"
+                               placeholder="从教务系统选课页获取，形如 62BBBB6C...">
+                    </div>
+                    <div class="col-6">
+                        <label class="form-label">检查间隔 (秒)</label>
+                        <input type="number" class="form-control" id="cfg_interval" placeholder="30">
+                    </div>
+                    <div class="col-6">
+                        <label class="form-label">当前轮次</label>
+                        <input type="text" class="form-control" id="cfg_round" readonly>
+                    </div>
                 </div>
-                <button class="btn btn-primary btn-sm" onclick="updateConfig()"><i class="fas fa-save me-1"></i>保存</button>
+                <div class="mt-3 d-flex gap-2">
+                    <button class="btn btn-primary btn-sm" onclick="updateParams()">
+                        <i class="fas fa-save me-1"></i>保存参数
+                    </button>
+                    <button class="btn btn-outline-primary btn-sm" onclick="refreshParams(this)">
+                        <i class="fas fa-sync-alt me-1"></i>从教务系统重新获取
+                    </button>
+                </div>
             </div>
 
             <!-- Manual Cookie Update -->
             <div class="section-card">
                 <h5><i class="fas fa-key me-2 text-warning"></i>更新 Cookies</h5>
                 <p class="text-muted-small">
-                    Cookies 过期后需重新获取。
+                    只需要 <code>JSESSIONID</code> 和 <code>route</code> 两个值。教务系统登录页的验证码只在
+                    “多次输错密码”后出现，正常登录拿到的 Cookie 可以直接复用，不需要处理验证码。
                 </p>
                 <div class="row g-2 mb-3">
                     <div class="col-12">
@@ -125,28 +152,57 @@ function loadConfigDetail() {
         if (!data) return;
         const el = document.getElementById('configDetail');
         const cookieStatus = data.has_jsessionid && data.has_route
-            ? '<span class="text-success"><i class="fas fa-check-circle"></i> 有效</span>'
+            ? '<span class="text-success"><i class="fas fa-check-circle"></i> 已配置</span>'
             : '<span class="text-danger"><i class="fas fa-times-circle"></i> 未配置</span>';
         el.innerHTML = '<div class="row g-2" style="font-size:13px;">'
             + '<div class="col-6"><span class="text-muted">教务系统:</span> ' + (data.base_url || '--') + '</div>'
             + '<div class="col-6"><span class="text-muted">Cookies:</span> ' + cookieStatus + '</div>'
-            + '<div class="col-6"><span class="text-muted">学年/学期:</span> ' + (data.xkxnm||'?') + ' / ' + (data.xkxqm||'?') + ' <small class="text-success">(自动)</small></div>'
-            + '<div class="col-6"><span class="text-muted">xkkz_id:</span> <small class="text-success">(自动)</small></div>'
+            + '<div class="col-6"><span class="text-muted">学年/学期:</span> ' + (data.xkxnm||'?') + ' / ' + (data.xkxqm||'?') + (data.xkxnmc ? ' <small class="text-muted">(' + data.xkxnmc + ' ' + (data.xkxqmc||'') + ')</small>' : '') + '</div>'
+            + '<div class="col-6"><span class="text-muted">轮次:</span> ' + (data.xklcmc || ('xklc=' + (data.xklc||'?'))) + '</div>'
+            + '<div class="col-12"><span class="text-muted">xkkz_id:</span> <code class="small">' + (data.xkkz_id || '未获取') + '</code></div>'
             + '<div class="col-6"><span class="text-muted">班级容量:</span> ' + (data.class_capacity||30) + ' 人</div>'
             + '<div class="col-6"><span class="text-muted">检查间隔:</span> ' + (data.check_interval||30) + ' 秒</div>'
             + '</div>';
+
+        document.getElementById('cfg_xkxnm').value = data.xkxnm || '';
+        document.getElementById('cfg_xkxqm').value = data.xkxqm || '';
+        document.getElementById('cfg_xkkz_id').value = data.xkkz_id || '';
         document.getElementById('cfg_interval').value = data.check_interval || 30;
+        document.getElementById('cfg_round').value = data.xklcmc
+            ? data.xklcmc + '（xklc=' + (data.xklc || '?') + '）'
+            : (data.xklc ? 'xklc=' + data.xklc : '未获取');
     });
 }
 
-function updateConfig() {
-    var body = { check_interval: parseInt(document.getElementById('cfg_interval').value) || 30 };
+function updateParams() {
+    var body = {
+        xkxnm: document.getElementById('cfg_xkxnm').value.trim(),
+        xkxqm: document.getElementById('cfg_xkxqm').value.trim(),
+        xkkz_id: document.getElementById('cfg_xkkz_id').value.trim(),
+        check_interval: parseInt(document.getElementById('cfg_interval').value) || 30,
+    };
+    Object.keys(body).forEach(function (k) {
+        if (body[k] === '') delete body[k];
+    });
     apiFetch('/api/config/update', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
     }).then(function(data) {
         if (data && data.success) { showToast(data.message, 'success'); loadConfigDetail(); }
         else if (data) { showToast(data.message, 'danger'); }
+    });
+}
+
+function refreshParams(btn) {
+    if (btn) { btn.disabled = true; btn.innerHTML = '<i class="fas fa-spinner fa-spin me-1"></i>获取中...'; }
+    apiFetch('/api/refresh', { method: 'POST' }).then(function(data) {
+        if (btn) { btn.disabled = false; btn.innerHTML = '<i class="fas fa-sync-alt me-1"></i>从教务系统重新获取'; }
+        if (data && data.success) {
+            showToast('参数已更新：' + (data.semester || ''), 'success');
+            loadConfigDetail();
+        } else if (data) {
+            showToast(data.message || '获取失败', 'danger');
+        }
     });
 }
 

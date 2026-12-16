@@ -55,6 +55,8 @@ class Config:
         self.kklxdm = '01'     # 课程类型代码
         self.xkxnmc = ''       # 学年名称（如 2025-2026）
         self.xkxqmc = ''       # 学期名称（如 夏）
+        self.xkkssj = ''       # 选课开始时间
+        self.xkjssj = ''       # 选课结束时间
 
     @property
     def cookies(self) -> dict:
@@ -86,6 +88,10 @@ class Config:
             'xkxqmc': self.xkxqmc,
             'xklc': self.xklc,
             'xklcmc': self.xklcmc,
+            'kklxdm': self.kklxdm,
+            'xkkz_id': self.xkkz_id,
+            'xh_id': self.xh_id,
+            'xqh_id': self.xqh_id,
         }
 
     def update_from_page(self, page_params: dict):
@@ -111,6 +117,7 @@ class Config:
             'xklc': 'xklc',
             'xklcmc': 'xklcmc',
             'kklxdm': 'kklxdm',
+            'firstKklxdm': 'kklxdm',
             'xkxnmc': 'xkxnmc',
             'xkxqmc': 'xkxqmc',
             'xkkssj': 'xkkssj',
